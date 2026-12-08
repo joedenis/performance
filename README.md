@@ -2,6 +2,8 @@
 
 Experiments in how CPU architecture affects C++ performance, measured with [Google Benchmark](https://github.com/google/benchmark).
 
+Tested on an Intel Core i5-4670K (Haswell).
+
 ## 1. Branch prediction: `if` vs branchless
 
 `bench.cpp` sums every element ≥ 128 in an array of 2²⁰ random ints (0–255), two ways:
@@ -11,7 +13,7 @@ Experiments in how CPU architecture affects C++ performance, measured with [Goog
 
 Each runs on unsorted data (the branch is a coin flip) and sorted data (the branch is predictable).
 
-### Results (4-core 3.8 GHz, 32 KiB L1d, 256 KiB L2, 6 MiB L3, GCC 13.3 -O2; medians of 10 repetitions with the governor set to `performance`)
+### Results (i5-4670K: 4-core 3.8 GHz, 32 KiB L1d, 256 KiB L2, 6 MiB L3, GCC 13.3 -O2; medians of 10 repetitions with the governor set to `performance`)
 
 | | unsorted | sorted |
 |---|---|---|
@@ -170,6 +172,59 @@ Twice the width and fewer instructions, but `sum_mask` only went from 0.25 to 0.
 
 Note: a `-march=native` build only runs on CPUs with the same instruction sets. On a CPU without AVX2 it crashes with "illegal instruction".
 
+## 4. Virtual dispatch: branch prediction vs cache misses
+
+`virtual_dispatch.cpp` sums `area()` over N shapes (half `Circle`, half `Rectangle`, both inheriting from an abstract `Shape`) through a `Shape*`. Each `s->area()` compiles to an **indirect call**, `call QWORD PTR [rax+0x10]`. The target address is loaded from the object's vtable at runtime, so the CPU has to predict *where* the call goes, not whether a branch is taken as in section 1.
+
+Four layouts vary one thing each, plus a floor with no virtual call:
+
+| | types grouped (target predictable) | types random (target a coin flip) |
+|---|---|---|
+| **contiguous** (two packed arrays) | `ContigSorted` | `ContigRandom` |
+| **scattered heap** (shuffled `unique_ptr`s) | `HeapSorted` | `HeapRandom` |
+
+`DODVectors` loops over `vector<Circle>` and `vector<Rectangle>` directly, so the calls are inlined: no vptr load and no indirect branch.
+
+N sweeps from 64 to 2M, so the working set grows past L1, L2 and L3. Built with `-O3 -march=native`.
+
+### Results (same machine; one run, governor not fixed)
+
+![ns per shape vs N for the five benchmarks](dispatch.png)
+
+| N | ContigSorted | ContigRandom | HeapSorted | HeapRandom | DODVectors |
+|---|---|---|---|---|---|
+| 64 | 2.25 | 2.22 | 2.28 | 2.26 | 0.97 |
+| 4K | 2.45 | 5.47 | 2.49 | 5.97 | 0.95 |
+| 64K | 2.46 | 5.50 | 3.11 | 7.46 | 0.96 |
+| 1M | 2.71 | 6.15 | 16.40 | 21.98 | 1.70 |
+
+ns per shape (`cpu_time ÷ N`).
+
+- **DODVectors (~0.95 ns):** GCC vectorised the multiplies, but the adds into `total` stay scalar and in order (no `-ffast-math`), so add latency sets the floor. Past 2¹⁹ the arrays come from RAM; the prefetcher keeps up, but bandwidth becomes the limit (1.7 ns).
+- **ContigSorted (~2.45 ns):** sequential memory and a predicted target. Slower than DOD because the call can't be inlined and `total` is saved to the stack around each call.
+- **ContigRandom (~5.5 ns):** sequential memory, half the targets mispredicted: 3 ns × 3.8 GHz ÷ 0.5 ≈ **23 cycles per mispredict**, the same as section 1. At small N it matches sorted, because the predictor learns a short repeating pattern; by ~2K it can't.
+- **HeapSorted:** predicted targets, scattered memory. Flat while it fits in L2, creeps up in L3, then jumps to ~17 ns past 2¹⁷ (RAM). Not ~80 ns, because the CPU runs ahead and overlaps several misses.
+- **HeapRandom:** both, and worse than the sum (~5.5 ns above HeapSorted vs ~3.4 ns in cache). A mispredict can't be detected until the vptr arrives from RAM, so it throws away the run-ahead work that kept HeapSorted fast.
+
+### Where the time goes (N = 1M, ns per shape)
+
+| Cost | Calculation | ns |
+|---|---|---|
+| The virtual call itself | ContigSorted − DOD | ~1.0 |
+| Mispredicted targets, data in cache | ContigRandom − ContigSorted | ~3.4 |
+| Scattered memory, targets predicted | HeapSorted − ContigSorted | ~13.7 |
+| Both | HeapRandom − ContigSorted | ~19.3 |
+
+- A well-predicted virtual call is cheap: about 1 ns.
+- At large N, **memory layout matters about 4x more than branch prediction**. Grouping objects by type helps, but storing them contiguously helps more.
+
+To reproduce the graph:
+
+```
+./build/virtual_dispatch --benchmark_format=csv > results.csv
+python3 plot_dispatch.py results.csv     # writes dispatch.png and prints a table
+```
+
 ## Build
 
 Requires CMake ≥ 3.20, GCC or Clang, and git (Google Benchmark is fetched automatically). Results above: Ubuntu 24.04, GCC 13.3.
@@ -181,6 +236,7 @@ Each section uses different flags in `target_compile_options` in `CMakeLists.txt
 | 1 | `-O2 -fno-if-conversion -fno-if-conversion2 -fno-tree-vectorize` |
 | 2 | `-O2` |
 | 3 | `-O3`, `-O3 -march=native`, `-O2 -fvect-cost-model=dynamic` |
+| 4 | `-O3 -march=native` (its own executable, `virtual_dispatch`) |
 
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -198,8 +254,3 @@ sudo cpupower frequency-set --governor performance
 ./build/bench
 sudo cpupower frequency-set --governor "$old"                       # restore it
 ```
-
-## Next
-
-- Memory hierarchy: pointer chasing across array sizes to measure L1 / L2 / L3 / RAM latency
-- Write bandwidth

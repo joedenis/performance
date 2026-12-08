@@ -26,11 +26,15 @@ target_link_libraries(bench PRIVATE benchmark::benchmark)
 
 target_compile_options(bench PRIVATE -O2 )
 
-# Section 4: the same sums over arrays that fit in L1, L2, L3, or only RAM.
-# Its own program, with its own flags: always the AVX2 build.
+# used in section 3 ("Why AVX2 isn't 2x faster"): the same sums over arrays
+# that fit in L1, L2, L3, or only RAM. Always the AVX2 build.
 add_executable(cache_sizes cache_sizes.cpp)
 target_link_libraries(cache_sizes PRIVATE benchmark::benchmark)
 target_compile_options(cache_sizes PRIVATE -O3 -march=native)
 
 
+# Section 4: virtual calls on shapes in random order vs grouped by type.
+add_executable(virtual_dispatch virtual_dispatch.cpp)
+target_link_libraries(virtual_dispatch PRIVATE benchmark::benchmark)
+target_compile_options(virtual_dispatch PRIVATE -O3 -march=native)
 
